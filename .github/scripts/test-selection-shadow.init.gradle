@@ -1,0 +1,51 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *     https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Fork-only tooling for measuring apache/grails-core#17309 (test selection) in shadow mode. It is not part
+// of that pull request and changes none of its code.
+//
+// The pull request applies the aggregate plugin to the root project, but the per-project plugin only to its
+// example application. This script applies the per-project plugin to the projects named in
+// -PshadowProjects (comma or space separated paths), as a build that adopts the plugin would, and sets two
+// documented settings of the testSelection extension for them:
+//  - recorder: this build's recorder project, because the recorder's default coordinates are not published;
+//  - includes: the framework's own packages, so that a test is credited with the classes of the other
+//    projects it executes, not only those under its project's package roots.
+//
+// Applied via: ./gradlew --init-script .github/scripts/test-selection-shadow.init.gradle -PshadowProjects=...
+
+def shadowProjects = (startParameter.projectProperties['shadowProjects'] ?: '')
+        .split(/[\s,]+/)
+        .findAll { String path -> path }
+def shadowIncludes = (startParameter.projectProperties['shadowIncludes'] ?: 'grails.*,org.grails.*,org.apache.grails.*')
+        .split(/[\s,]+/)
+        .findAll { String pattern -> pattern }
+
+gradle.rootProject { Project root ->
+    // after the root build script has applied the aggregate plugin, whose classes the projects below then see,
+    // and before the projects below are evaluated
+    root.afterEvaluate {
+        shadowProjects.each { String path ->
+            Project project = root.project(path)
+            project.pluginManager.apply('org.apache.grails.gradle.grails-test-selection')
+            project.extensions.configure('testSelection') { selection ->
+                selection.recorder.set(root.project(':grails-testing-support-test-index'))
+                selection.includes.set(shadowIncludes)
+            }
+        }
+    }
+}
