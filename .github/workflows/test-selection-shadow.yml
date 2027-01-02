@@ -38,7 +38,7 @@ permissions:
   contents: read
 env:
   # The projects whose tests every shadow run runs: no containers, and together well under half an hour.
-  SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web'
+  SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web,:grails-web-mvc,:grails-web-url-mappings,:grails-datamapping-core'
   # The per-project plugin goes on every project, as in a build that adopts it: see the init script.
   GRADLE_SHADOW_ARGUMENTS: >-
     --init-script .github/scripts/test-selection-shadow.init.gradle
@@ -195,6 +195,9 @@ jobs:
           - revert-9d98736a2e1 # grails-core: config lists
           - revert-628fb25fddf # grails-core: property source lists
           - revert-f3380ea9d8f # grails-i18n: message basenames
+          # the two fixes whose changed tests the selection leaves out: do those tests fail without the fix?
+          - revert-d4327e0f696 # grails-web-url-mappings: UrlMappingsHandlerMapping; GrailsExceptionResolverSpec not selected
+          - revert-9dc7b3bd7c4 # grails-datamapping-core and grails-datastore-core; DomainClassArtefactHandlerSpec not selected
           # a planted bug in a class whose source file has another name
           - misnamed-source-file
     env:
