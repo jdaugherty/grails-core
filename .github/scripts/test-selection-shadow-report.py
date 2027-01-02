@@ -94,6 +94,7 @@ def row(args):
 
     result = {
         'change': args.change,
+        'part': args.part,
         'description': args.description,
         'mode': selection.get('mode'),
         'reason': selection.get('reason'),
@@ -202,10 +203,37 @@ def render(rows, detail=False):
     return '\n'.join(lines)
 
 
+def merge_rows(parts):
+    """One row per change from the rows of its shards, which ran different test tasks with the same selection."""
+    by_change = {}
+    for r in parts:
+        merged = by_change.get(r['change'])
+        if merged is None:
+            by_change[r['change']] = dict(r, parts=[r.get('part')], fixTests=[dict(t) for t in r.get('fixTests') or []])
+            continue
+        merged['parts'].append(r.get('part'))
+        for key in ('testClassesRun', 'testClassesSelected', 'secondsAll', 'secondsSelected'):
+            merged[key] = round(merged.get(key, 0) + r.get(key, 0), 1)
+        for key in ('failedInside', 'escapes', 'tasksRun', 'tasksNotRun', 'tasksSelectionSkips'):
+            merged[key] = (merged.get(key) or []) + (r.get(key) or [])
+        merged['shadowReport'] = merged.get('shadowReport') and r.get('shadowReport')
+        tests = {t['test']: t for t in merged['fixTests']}
+        for t in r.get('fixTests') or []:
+            if t['test'] in tests:
+                for key in ('selected', 'failed', 'ran'):
+                    tests[t['test']][key] = tests[t['test']].get(key) or t.get(key)
+            else:
+                merged['fixTests'].append(dict(t))
+    return [by_change[c] for c in sorted(by_change)]
+
+
 def table(args):
-    rows = []
+    parts = []
     for path in sorted(glob.glob(os.path.join(args.rows, '**', 'row-*.json'), recursive=True)):
-        rows.append(load(path))
+        parts.append(load(path))
+    rows = merge_rows(parts)
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(rows, f, indent=2)
     markdown = '## Test selection in shadow mode\n\n' + (args.header + '\n\n' if args.header else '') + render(rows, detail=True)
     print(markdown)
     summary = os.environ.get('GITHUB_STEP_SUMMARY')
@@ -252,6 +280,7 @@ def merge_index(args):
         json.dump(merged, f)
     lines.append('| merged | %d | %d | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests']),
                                                        len(merged.get('sources') or {}), len(merged.get('unrecordable') or {})))
+    lines += suite_lines(args.shards)
     lines += ['', '- Commit: `%s`' % merged['commit'], '- Test tasks: %d' % len(tasks),
               '', '<details><summary>Test tasks</summary>', '', ' '.join('`%s`' % t for t in tasks), '', '</details>']
     markdown = '\n'.join(lines)
@@ -261,6 +290,34 @@ def merge_index(args):
         with open(summary, 'a', encoding='utf-8') as f:
             f.write(markdown + '\n')
     return 0
+
+
+def suite_lines(shards):
+    """Per suite: its shards (directories test-index-<suite>-<shard>), test tasks, test classes, classes, class time and
+    how long its indexing runs took, from the index, test-times.json and test-index-timing.json of each shard."""
+    suites = {}
+    for path in shards:
+        directory = os.path.dirname(path)
+        suite = re.sub(r'^test-index-', '', os.path.basename(directory)).rsplit('-', 1)[0]
+        index = load(path)
+        entry = suites.setdefault(suite, {'shards': 0, 'tasks': set(), 'tests': set(), 'classes': set(), 'seconds': 0.0, 'minutes': []})
+        entry['shards'] += 1
+        entry['tasks'].update(t for ts in index['tests'].values() for t in ts)
+        entry['tests'].update((test, t) for test, ts in index['tests'].items() for t in ts)
+        entry['classes'].update(index['classes'])
+        entry['seconds'] += sum((load(os.path.join(directory, 'test-times.json')) or {}).values())
+        timing = load(os.path.join(directory, 'test-index-timing.json')) or {}
+        if timing.get('seconds') is not None:
+            entry['minutes'].append(timing['seconds'] / 60.0)
+    if len(suites) < 2 and not any(e['minutes'] for e in suites.values()):
+        return []
+    lines = ['', '| Suite | Shards | Test tasks | Test classes | Classes they execute | Class time (s) | Indexing run per shard (min) |',
+             '|---|---|---|---|---|---|---|']
+    for suite, e in sorted(suites.items()):
+        minutes = ', '.join('%.0f' % m for m in sorted(e['minutes'])) or '-'
+        lines.append('| %s | %d | %d | %d | %d | %.0f | %s |' % (suite, e['shards'], len(e['tasks']), len(e['tests']),
+                                                             len(e['classes']), e['seconds'], minutes))
+    return lines
 
 
 def times(args):
@@ -299,6 +356,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     r = commands.add_parser('row')
     r.add_argument('--change', required=True)
+    r.add_argument('--part', default='')
     r.add_argument('--description', default='')
     r.add_argument('--selection', default='build/test-selection.json')
     r.add_argument('--shadow', default='build/test-selection-shadow.json')
@@ -309,6 +367,7 @@ def main():
     r.add_argument('--out', required=True)
     t = commands.add_parser('table')
     t.add_argument('--rows', required=True)
+    t.add_argument('--out', default='shadow-rows.json')
     t.add_argument('--header', default='')
     m = commands.add_parser('merge-index')
     m.add_argument('--out', required=True)

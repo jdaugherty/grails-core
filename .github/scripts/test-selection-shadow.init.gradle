@@ -25,7 +25,10 @@
 // documented settings of the testSelection extension for them:
 //  - recorder: this build's recorder project, because the recorder's default coordinates are not published;
 //  - includes: the framework's own packages, so that a test is credited with the classes of the other
-//    projects it executes, not only those under its project's package roots.
+//    projects it executes, plus the project's own package roots (two segments, as the plugin derives them),
+//    which for the test applications are packages of their own (functionaltests, gorm, ...).
+// It also turns the JUnit XML reports of every test task back on: the Hibernate 7 modules turn them off in CI,
+// and the shadow run reads the test classes' durations from them.
 //
 // Applied via: ./gradlew --init-script .github/scripts/test-selection-shadow.init.gradle -PshadowProjects=...
 
@@ -47,7 +50,51 @@ gradle.rootProject { Project root ->
             project.pluginManager.apply('org.apache.grails.gradle.grails-test-selection')
             project.extensions.configure('testSelection') { selection ->
                 selection.recorder.set(root.project(':grails-testing-support-test-index'))
-                selection.includes.set(shadowIncludes)
+                // read when the plugin configures the test tasks, after the project's build script set its sources
+                selection.includes.set(project.provider { (shadowIncludes + packageRoots(project)).unique() })
+            }
+            Closure junitXml = { project.tasks.withType(Test).configureEach { Test test -> test.reports.junitXml.required.set(true) } }
+            if (project.state.executed) {
+                junitXml()
+            } else {
+                project.afterEvaluate(junitXml)
+            }
+        }
+    }
+}
+
+// The package roots of the project's source directories: two segments (functionaltests.*, grails.gorm.*), or three
+// below an organisation prefix such as org or com (org.apache.grails.*, org.hibernate.boot.*), so that no root takes in
+// the libraries of the same organisation (org.apache.* would instrument Groovy and Tomcat); a class in the default
+// package gives its own name.
+static List<String> packageRoots(Project project) {
+    Set<String> roots = new TreeSet<>()
+    def sourceSets = project.extensions.findByName('sourceSets')
+    sourceSets?.each { sourceSet ->
+        (sourceSet.allSource.srcDirs - sourceSet.resources.srcDirs).findAll { File dir -> dir.directory }.each { File dir ->
+            collectRoots(dir, [], roots)
+        }
+    }
+    roots as List<String>
+}
+
+static void collectRoots(File dir, List<String> segments, Set<String> roots) {
+    ((dir.listFiles() ?: new File[0]) as List<File>).each { File child ->
+        if (child.file && child.name ==~ /.+\.(groovy|java)/) {
+            if (segments) {
+                roots << (segments.join('.') + '.*')
+            } else {
+                String name = child.name.replaceFirst(/\.(groovy|java)$/, '')
+                roots << name
+                roots << (name + '$*')
+            }
+        } else if (child.directory && child.name ==~ /[A-Za-z_$][A-Za-z0-9_$]*/) {
+            List<String> next = segments + child.name
+            int depth = next[0] in ['org', 'com', 'net', 'io'] ? 3 : 2
+            if (next.size() >= depth) {
+                roots << (next.join('.') + '.*')
+            } else {
+                collectRoots(child, next, roots)
             }
         }
     }
