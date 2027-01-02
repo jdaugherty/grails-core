@@ -50,7 +50,7 @@ env:
   SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web,:grails-web-mvc,:grails-web-url-mappings,:grails-datamapping-core'
   # The init script only keeps the JUnit XML reports on, for the class times of the indexing run.
   # empty: build the index in this run
-  REUSE_INDEX_FROM_RUN: '53250524241'
+  REUSE_INDEX_FROM_RUN: ''
   GRADLE_SHADOW_ARGUMENTS: >-
     --init-script .github/scripts/test-selection-shadow.init.gradle
     --stacktrace
@@ -274,14 +274,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # core: a planted bug in a class whose source file has another name
-          - { change: misnamed-source-file, suite: core-projects, shard: 0, count: 1 }
-          # functional: an AST transformation, and work an application does while it starts
+          # the two undone fixes that escaped at 44380a16701, both AST transformations, whose sources are full-run
+          # paths of this build since a0e1aae276a
           - { change: revert-7c69251c843, suite: functional, shard: 0, count: 2 } # TransactionalTransform, @NotTransactional on services
           - { change: revert-7c69251c843, suite: functional, shard: 1, count: 2 }
-          - { change: revert-3a668ca0a6b, suite: functional, shard: 0, count: 2 } # GrailsModelConverter, the OpenAPI document
-          - { change: revert-3a668ca0a6b, suite: functional, shard: 1, count: 2 }
-          # Hibernate 7: an AST transformation
           - { change: revert-c262e97a03d, suite: hibernate7, shard: 0, count: 3 } # HibernateEntityTransformation, @ManagedEntity ids
           - { change: revert-c262e97a03d, suite: hibernate7, shard: 1, count: 3 }
           - { change: revert-c262e97a03d, suite: hibernate7, shard: 2, count: 3 }
