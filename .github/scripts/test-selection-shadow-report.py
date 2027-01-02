@@ -239,8 +239,6 @@ def merge_index(args):
                                                           len(index.get('startupTests') or []), len(index.get('sources') or {}),
                                                           len(index.get('unrecordable') or {})))
     merged['startupTests'] = sorted(startup)
-    with open(args.out, 'w', encoding='utf-8') as f:
-        json.dump(merged, f)
     tasks = sorted({task for tasks in merged['tests'].values() for task in tasks})
     # a shard lists as unrecordable a class no test of its own executed; a test of another shard may have
     recorded = set(merged['classes']) | set(merged['tests'])
@@ -250,6 +248,8 @@ def merge_index(args):
     for key in ('sources', 'unrecordable'):
         if not merged[key]:
             del merged[key]  # an index of a plugin version without the key
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(merged, f)
     lines.append('| merged | %d | %d | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests']),
                                                        len(merged.get('sources') or {}), len(merged.get('unrecordable') or {})))
     lines += ['', '- Commit: `%s`' % merged['commit'], '- Test tasks: %d' % len(tasks),
