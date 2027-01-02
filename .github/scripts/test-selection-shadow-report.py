@@ -109,6 +109,7 @@ def row(args):
     run = would_run = 0
     time_all = time_selected = 0.0
     escapes, caught, failed_tests, tasks_run, skipped_tasks = [], [], set(), [], []
+    ran_tests = set()
     for task in (shadow or {}).get('tasks', []):
         path = task['taskPath']
         tasks_run.append(path)
@@ -126,6 +127,7 @@ def row(args):
         escapes += ['%s %s' % (path, t) for t in task.get('escapes') or []]
         caught += ['%s %s' % (path, t) for t in sorted(set(task.get('failed') or []) - set(task.get('escapes') or []))]
         failed_tests.update(task.get('failed') or [])
+        ran_tests.update(executed)
 
     result.update({
         'testClassesRun': run,
@@ -138,7 +140,7 @@ def row(args):
         'tasksNotRun': [t for t in expected_tasks if t not in tasks_run],
         'tasksSelectionSkips': skipped_tasks,
         'fixTests': [
-            {'test': t, 'selected': full or t in selected_tests, 'failed': t in failed_tests}
+            {'test': t, 'selected': full or t in selected_tests, 'failed': t in failed_tests, 'ran': t in ran_tests}
             for t in expected_tests
         ],
     })
@@ -193,8 +195,8 @@ def render(rows, detail=False):
                 if values:
                     lines.append('- %s: %s' % (label, ', '.join('`%s`' % v for v in values)))
             for t in r.get('fixTests') or []:
-                lines.append('- Fix test `%s`: %s, %s' % (
-                    t['test'], 'selected' if t['selected'] else '**not selected**', 'failed' if t['failed'] else 'passed'))
+                outcome = 'failed' if t['failed'] else 'passed' if t.get('ran', True) else 'not run in the shadow run'
+                lines.append('- Fix test `%s`: %s, %s' % (t['test'], 'selected' if t['selected'] else '**not selected**', outcome))
             if not r.get('shadowReport'):
                 lines.append('- **No shadow report**: the shadow run did not get as far as its report')
     return '\n'.join(lines)
@@ -214,9 +216,11 @@ def table(args):
 
 
 def merge_index(args):
-    merged = {'version': 1, 'commit': None, 'built': None, 'tests': {}, 'classes': {}, 'startupTests': [], 'sources': {}}
+    merged = {'version': 1, 'commit': None, 'built': None, 'tests': {}, 'classes': {}, 'startupTests': [], 'sources': {},
+              'unrecordable': {}}
     startup = set()
-    lines = ['## Test index', '', '| Shard | Test classes | Classes | Startup tests | Source files |', '|---|---|---|---|---|']
+    lines = ['## Test index', '', '| Shard | Test classes | Classes | Startup tests | Source files | Unrecordable source files |',
+             '|---|---|---|---|---|---|']
     for path in sorted(args.shards):
         index = load(path)
         if merged['commit'] not in (None, index['commit']):
@@ -228,18 +232,26 @@ def merge_index(args):
         for name, tests in index['classes'].items():
             merged['classes'][name] = sorted(set(merged['classes'].get(name, [])) | set(tests))
         startup.update(index.get('startupTests') or [])
-        for source, declared in (index.get('sources') or {}).items():
-            merged['sources'][source] = sorted(set(merged['sources'].get(source, [])) | set(declared))
-        lines.append('| `%s` | %d | %d | %d | %d |' % (os.path.relpath(path), len(index['tests']), len(index['classes']),
-                                                     len(index.get('startupTests') or []), len(index.get('sources') or {})))
+        for key in ('sources', 'unrecordable'):
+            for source, declared in (index.get(key) or {}).items():
+                merged[key][source] = sorted(set(merged[key].get(source, [])) | set(declared))
+        lines.append('| `%s` | %d | %d | %d | %d | %d |' % (os.path.relpath(path), len(index['tests']), len(index['classes']),
+                                                          len(index.get('startupTests') or []), len(index.get('sources') or {}),
+                                                          len(index.get('unrecordable') or {})))
     merged['startupTests'] = sorted(startup)
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(merged, f)
     tasks = sorted({task for tasks in merged['tests'].values() for task in tasks})
-    if not merged['sources']:
-        del merged['sources']  # an index of a plugin version without the key
-    lines.append('| merged | %d | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests']),
-                                                  len(merged.get('sources') or {})))
+    # a shard lists as unrecordable a class no test of its own executed; a test of another shard may have
+    recorded = set(merged['classes']) | set(merged['tests'])
+    merged['unrecordable'] = {source: [c for c in declared if c not in recorded]
+                              for source, declared in merged['unrecordable'].items()}
+    merged['unrecordable'] = {source: declared for source, declared in merged['unrecordable'].items() if declared}
+    for key in ('sources', 'unrecordable'):
+        if not merged[key]:
+            del merged[key]  # an index of a plugin version without the key
+    lines.append('| merged | %d | %d | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests']),
+                                                       len(merged.get('sources') or {}), len(merged.get('unrecordable') or {})))
     lines += ['', '- Commit: `%s`' % merged['commit'], '- Test tasks: %d' % len(tasks),
               '', '<details><summary>Test tasks</summary>', '', ' '.join('`%s`' % t for t in tasks), '', '</details>']
     markdown = '\n'.join(lines)

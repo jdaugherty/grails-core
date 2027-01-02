@@ -105,6 +105,7 @@ def category(selection, total):
     for key, label in (('no relevant changes', 'full: only ignorable files (documentation and the like)'),
                        ('build, configuration or resources changed', 'full: build, configuration or resource file'),
                        ('no rule maps', 'full: a file no rule maps (outside the indexed projects, or no rule)'),
+                       ('coverage cannot record', 'full: a class coverage cannot record (no code, or constants)'),
                        ('missing from the index', 'full: more modified classes missing from the index than unindexedLimit'),
                        ('adds classes no test is known to reach', 'full: added classes that select no test'),
                        ('interceptor', 'full: an added interceptor'),
