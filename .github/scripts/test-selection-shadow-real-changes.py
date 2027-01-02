@@ -74,6 +74,17 @@ def index_total(index):
     return sum(len(tasks) for tasks in index['tests'].values())
 
 
+def load_times(path):
+    """'<task path> <test class>' to the seconds the class took in the indexing run, from its JUnit XML report."""
+    return load(path) if path and os.path.isfile(path) else {}
+
+
+def selected_seconds(selection, times, total_seconds):
+    if selection.get('mode') != 'selected':
+        return total_seconds
+    return sum(times.get('%s %s' % (task, test), 0.0) for task, tests in (selection.get('tasks') or {}).items() for test in tests)
+
+
 def indexed_dirs(index, layout):
     """Directories of the projects whose tests the index holds; a project without test sources counts too."""
     indexed_projects = {task.rsplit(':', 1)[0] or ':' for tasks in index['tests'].values() for task in tasks}
@@ -107,6 +118,8 @@ def category(selection, total):
 def savings(args):
     index = load(args.index)
     total = index_total(index)
+    times = load_times(args.times)
+    total_seconds = sum(times.values())
     commits = git('rev-list', '--first-parent', '-n', str(args.commits), args.ref).split()
     changed_file = os.path.abspath('build/shadow/changed.txt')
     rows = []
@@ -130,6 +143,8 @@ def savings(args):
             'category': category(selection, total),
             'reason': selection.get('reason'),
             'selected': selected_count(selection) if selection.get('mode') == 'selected' else total,
+            'seconds': round(selected_seconds(selection, times, total_seconds), 1),
+            'tasks': selection.get('tasks') if selection.get('mode') == 'selected' else None,
             'unindexedClasses': selection.get('unindexedClasses') or [],
         })
         print('%s %-9s %5d/%d %s' % (commit[:11], selection.get('mode'), rows[-1]['selected'], total, rows[-1]['category']), flush=True)
@@ -139,7 +154,8 @@ def savings(args):
         relevant = [f for f in r['files'] if not ignorable(f)]
         r['insideIndex'] = bool(relevant) and all(any(f.startswith(d) for d in dirs) for f in relevant)
 
-    result = {'ref': args.ref, 'indexCommit': index.get('commit'), 'indexedTestClasses': total, 'commits': rows}
+    result = {'ref': args.ref, 'indexCommit': index.get('commit'), 'indexedTestClasses': total,
+              'indexedSeconds': round(total_seconds, 1), 'commits': rows}
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(result, f, indent=2)
     write_summary(render_savings(result))
@@ -159,25 +175,38 @@ def render_savings(result):
              'as a push or a merged pull request brings it in. "Inside the index" means every changed file that is not '
              'documentation is in a project whose tests the index holds (or that has no tests of its own).' % (
                  (result.get('indexCommit') or '')[:11], total), '']
+    seconds = result.get('indexedSeconds') or 0
+    if seconds:
+        lines.insert(-1, 'The indexed test classes took %.0f s in the indexing run, summed over the classes (JUnit reports, '
+                         'under the JaCoCo agent, not wall-clock).' % seconds)
     categories = {}
     for r in rows:
         categories.setdefault(r['category'], []).append(r)
-    lines += ['| Outcome | Commits | Inside the index | Test classes run, mean share |', '|---|---|---|---|']
+
+    def shares(members):
+        classes = sum(r['selected'] for r in members) / (len(members) * total) if total and members else 0
+        time = sum(r.get('seconds', 0) for r in members) / (len(members) * seconds) if seconds and members else 0
+        return classes, time
+
+    lines += ['| Outcome | Commits | Inside the index | Test classes run, mean share | Class time run, mean share |', '|---|---|---|---|---|']
     for name, members in sorted(categories.items(), key=lambda item: -len(item[1])):
-        share = sum(r['selected'] for r in members) / (len(members) * total) if total else 0
-        lines.append('| %s | %d | %d | %.0f%% |' % (name, len(members), sum(1 for r in members if r['insideIndex']), 100 * share))
+        classes, time = shares(members)
+        lines.append('| %s | %d | %d | %.0f%% | %s |' % (name, len(members), sum(1 for r in members if r['insideIndex']),
+                                                         100 * classes, '%.0f%%' % (100 * time) if seconds else '-'))
     inside = [r for r in rows if r['insideIndex']]
-    if rows:
-        share_all = sum(r['selected'] for r in rows) / (len(rows) * total) if total else 0
-        lines.append('')
-        lines.append('- Over all %d commits: %.0f%% of the indexed test classes would run, on average.' % (len(rows), 100 * share_all))
-    if inside:
-        share_inside = sum(r['selected'] for r in inside) / (len(inside) * total) if total else 0
-        lines.append('- Over the %d commits inside the index: %.0f%%.' % (len(inside), 100 * share_inside))
-    lines += ['', '<details><summary>Every commit</summary>', '', '| Commit | Subject | Files | Inside the index | Outcome | Test classes |', '|---|---|---|---|---|---|']
+    selective = [r for r in rows if r['mode'] == 'selected']
+    lines.append('')
+    for label, members in (('all %d commits' % len(rows), rows), ('the %d selective commits' % len(selective), selective),
+                           ('the %d commits inside the index' % len(inside), inside)):
+        if members:
+            classes, time = shares(members)
+            lines.append('- Over %s: %.0f%% of the indexed test classes would run on average%s.' % (
+                label, 100 * classes, ', %.0f%% of their class time' % (100 * time) if seconds else ''))
+    lines += ['', '<details><summary>Every commit</summary>', '', '| Commit | Subject | Files | Inside the index | Outcome | Test classes | Class time (s) |', '|---|---|---|---|---|---|---|']
     for r in rows:
-        lines.append('| `%s` | %s | %d | %s | %s | %d |' % (r['commit'], r['subject'].replace('|', '\\|')[:80], len(r['files']),
-                                                          'yes' if r['insideIndex'] else 'no', r['category'], r['selected']))
+        lines.append('| `%s` | %s | %d | %s | %s | %d | %.0f |' % (r['commit'], r['subject'].replace('|', '\\|')[:80], len(r['files']),
+                                                                 'yes' if r['insideIndex'] else 'no', r['category'], r['selected'],
+                                                                 r.get('seconds', 0)))
     lines += ['', '</details>']
     return '\n'.join(lines)
 
@@ -204,6 +233,8 @@ def fix_candidates(base, count, dirs):
 def fixes(args):
     index = load(args.index)
     total = index_total(index)
+    times = load_times(args.times)
+    total_seconds = sum(times.values())
     # the layout of the group, for the indexed projects' directories
     select(args.gradle_args, ['-Pgrails.test.index.file=' + args.index, '-Pgrails.test.base=HEAD'])
     dirs = indexed_dirs(index, load(LAYOUT))
@@ -230,6 +261,7 @@ def fixes(args):
             'mode': selection.get('mode'),
             'category': category(selection, total),
             'selected': selected_count(selection) if not full else total,
+            'seconds': round(selected_seconds(selection, times, total_seconds), 1),
             'fixTests': {t: full or t in selected for t in fix_tests},
             'unindexedClasses': selection.get('unindexedClasses') or [],
         })
@@ -238,7 +270,8 @@ def fixes(args):
                                                            sum(r['fixTests'].values()), len(r['fixTests'])), flush=True)
         if len(rows) >= args.limit:
             break
-    result = {'base': args.base, 'indexCommit': index.get('commit'), 'indexedTestClasses': total, 'fixes': rows}
+    result = {'base': args.base, 'indexCommit': index.get('commit'), 'indexedTestClasses': total,
+              'indexedSeconds': round(total_seconds, 1), 'fixes': rows}
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(result, f, indent=2)
     write_summary(render_fixes(result))
@@ -259,8 +292,10 @@ def render_fixes(result):
                  sum(sum(r['fixTests'].values()) for r in rows), sum(len(r['fixTests']) for r in rows),
                  len(missed), len({r['commit'] for r, _ in missed}))]
     if selective:
-        lines.append('- Selective fixes run %.0f%% of the %d indexed test classes on average' % (
-            100.0 * sum(r['selected'] for r in selective) / (len(selective) * total), total))
+        seconds = result.get('indexedSeconds') or 0
+        lines.append('- Selective fixes run %.0f%% of the %d indexed test classes on average%s' % (
+            100.0 * sum(r['selected'] for r in selective) / (len(selective) * total), total,
+            ', %.0f%% of their class time' % (100.0 * sum(r.get('seconds', 0) for r in selective) / (len(selective) * seconds)) if seconds else ''))
     lines += ['', '| Commit | Subject | Outcome | Test classes | Fix tests selected | Not selected |', '|---|---|---|---|---|---|']
     for r in rows:
         not_selected = [t.rsplit('.', 1)[-1] for t, ok in r['fixTests'].items() if not ok]
@@ -286,6 +321,7 @@ def main():
     s.add_argument('--ref', required=True)
     s.add_argument('--commits', type=int, default=50)
     s.add_argument('--gradle-args', default='')
+    s.add_argument('--times')
     s.add_argument('--out', required=True)
     f = commands.add_parser('fixes')
     f.add_argument('--index', required=True)
@@ -293,6 +329,7 @@ def main():
     f.add_argument('--commits', type=int, default=400, help='how many commits below the base to look through')
     f.add_argument('--limit', type=int, default=40, help='how many fixes to select for')
     f.add_argument('--gradle-args', default='')
+    f.add_argument('--times')
     f.add_argument('--out', required=True)
     args = parser.parse_args()
     os.makedirs('build/shadow', exist_ok=True)

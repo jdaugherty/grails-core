@@ -23,6 +23,7 @@ row:   reads what one shadow run left (the selection, the shadow report, the lay
        outside the selection, and for a reverted fix whether its tests were selected.
 table: renders the rows of every run as one Markdown table.
 merge-index: merges the indexes of shards that ran different test tasks at the same commit into one.
+times: the seconds each indexed test class took, from the JUnit XML reports of the indexing run.
 
 The times are the sums of the test classes' own durations from the JUnit XML reports, not wall-clock time: they
 leave out Gradle, compilation and JVM start-up, and the forks run in parallel.
@@ -250,6 +251,37 @@ def merge_index(args):
     return 0
 
 
+def times(args):
+    """'<task path> <test class>' to seconds, for the test classes of the index; the task is matched by its name."""
+    index = load(args.index)
+    result = {}
+    for report in glob.glob(os.path.join(args.root, '**', 'build', 'test-results', '*', 'TEST-*.xml'), recursive=True):
+        task = os.path.basename(os.path.dirname(report))
+        try:
+            suite = ElementTree.parse(report).getroot()
+        except ElementTree.ParseError:
+            continue
+        test = outermost(suite.get('name', ''))
+        paths = [p for p in index['tests'].get(test, []) if p.rsplit(':', 1)[-1] == task]
+        if len(paths) == 1:
+            key = '%s %s' % (paths[0], test)
+            result[key] = round(result.get(key, 0.0) + float(suite.get('time') or 0), 3)
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(result, f, indent=1, sort_keys=True)
+    print('%d test classes with a time, %.0f s in all' % (len(result), sum(result.values())))
+    return 0
+
+
+def merge_times(args):
+    merged = {}
+    for path in args.files:
+        merged.update(load(path) or {})
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(merged, f, indent=1, sort_keys=True)
+    print('%d test classes with a time, %.0f s in all' % (len(merged), sum(merged.values())))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
@@ -269,8 +301,15 @@ def main():
     m = commands.add_parser('merge-index')
     m.add_argument('--out', required=True)
     m.add_argument('shards', nargs='+')
+    ti = commands.add_parser('times')
+    ti.add_argument('--index', required=True)
+    ti.add_argument('--root', default='.')
+    ti.add_argument('--out', required=True)
+    mt = commands.add_parser('merge-times')
+    mt.add_argument('--out', required=True)
+    mt.add_argument('files', nargs='+')
     args = parser.parse_args()
-    return {'row': row, 'table': table, 'merge-index': merge_index}[args.command](args)
+    return {'row': row, 'table': table, 'merge-index': merge_index, 'times': times, 'merge-times': merge_times}[args.command](args)
 
 
 if __name__ == '__main__':

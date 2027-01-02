@@ -89,11 +89,14 @@ jobs:
             echo "::warning::The indexing run of shard ${SHARD} failed (exit status ${status}); the index still records what every test class that ran executed"
           fi
           echo "Indexing run of shard ${SHARD}: exit status ${status}" >> "$GITHUB_STEP_SUMMARY"
+          python3 .github/scripts/test-selection-shadow-report.py times --index build/test-index.json --out build/test-times.json
       - name: "📤 Upload the index of the shard"
         uses: actions/upload-artifact@v7.0.1
         with:
           name: test-index-shard-${{ matrix.shard }}
-          path: build/test-index.json
+          path: |
+            build/test-index.json
+            build/test-times.json
           if-no-files-found: error
   merge-index:
     name: "Merge the test index"
@@ -112,12 +115,16 @@ jobs:
           pattern: test-index-shard-*
           path: shards
       - name: "🔗 Merge them"
-        run: python3 .github/scripts/test-selection-shadow-report.py merge-index --out test-index.json shards/*/test-index.json
+        run: |
+          python3 .github/scripts/test-selection-shadow-report.py merge-index --out test-index.json shards/*/test-index.json
+          python3 .github/scripts/test-selection-shadow-report.py merge-times --out test-times.json shards/*/test-times.json
       - name: "📤 Upload the index"
         uses: actions/upload-artifact@v7.0.1
         with:
           name: test-index
-          path: test-index.json
+          path: |
+            test-index.json
+            test-times.json
           if-no-files-found: error
   real-changes:
     name: "Selections for real changes"
@@ -156,6 +163,7 @@ jobs:
           --index build/shadow/test-index.json
           --ref apache/8.0.x
           --commits 100
+          --times build/shadow/test-times.json
           --gradle-args "$GRADLE_SHADOW_ARGUMENTS"
           --out build/shadow/savings.json
       - name: "🐛 Selections for undone fixes"
@@ -165,6 +173,7 @@ jobs:
           --base "$(git merge-base HEAD apache/8.0.x)"
           --commits 800
           --limit 60
+          --times build/shadow/test-times.json
           --gradle-args "$GRADLE_SHADOW_ARGUMENTS"
           --out build/shadow/fixes.json
       - name: "📤 Upload the selections"
