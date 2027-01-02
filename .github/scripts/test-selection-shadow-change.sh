@@ -53,7 +53,7 @@ case "$change" in
         git diff --name-only --diff-filter=AM "${commit}^" "${commit}" -- \
                 ':(glob)**/src/test/**/*.groovy' ':(glob)**/src/test/**/*.java' \
                 ':(glob)**/src/integration-test/**/*.groovy' ':(glob)**/src/integration-test/**/*.java' \
-            | sort -u > "$expected_tests"
+            | sort -u | while read -r source; do [[ -f "$source" ]] && echo "$source"; done > "$expected_tests" || true
         ;;
     misnamed-source-file)
         # WriterFilteringMap.groovy declares WriteFilteringMap: a file whose name is not its class's

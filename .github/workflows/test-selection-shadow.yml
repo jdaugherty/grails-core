@@ -17,11 +17,12 @@
 # that pull request and never runs in apache/grails-core: every job is skipped there, and it only reacts to
 # pushes to shadow/** branches of a fork, on the fork's own runners.
 #
-# 1. index:        runs three suites under the recorder, in shards, with the per-project plugin on every project:
-#                  the core tests (-PonlyCoreTests, the "Build Grails-Core" jobs of gradle.yml), the functional tests
-#                  and the Hibernate 7 tests, with the properties gradle.yml runs them with
-#                  (.github/scripts/test-selection-shadow-tasks.sh).
-# 2. merge-index:  one test index of the shards that produced one.
+# 1. index:        runs three suites under the recorder, in shards: the core tests (-PonlyCoreTests, the "Build
+#                  Grails-Core" jobs of gradle.yml), the functional tests and the Hibernate 7 tests, with the
+#                  properties gradle.yml runs them with (.github/scripts/test-selection-shadow-tasks.sh). The build
+#                  applies the plugins itself when asked for an index (gradle/test-selection.settings.gradle).
+# 2. merge-index:  puts the shards' indexes in one directory, which selectTests merges itself
+#                  (-Pgrails.test.index.file=<directory>), and merges them once more into a file for the statistics.
 # 3. real-changes: selections without running a test: for the last commits of apache/grails-core 8.0.x, and for
 #                  recent fixes whose main-source part is undone, whether their own tests are selected.
 # 4. shadow:       one job per change and shard. Applies the change to the working tree (undoing the main-source
@@ -41,10 +42,9 @@ permissions:
 env:
   # The projects whose tests the shadow runs of the core changes run: no containers, well under half an hour.
   SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web,:grails-web-mvc,:grails-web-url-mappings,:grails-datamapping-core'
-  # The per-project plugin goes on every project, as in a build that adopts it: see the init script.
+  # The init script only keeps the JUnit XML reports on, for the class times of the indexing run.
   GRADLE_SHADOW_ARGUMENTS: >-
     --init-script .github/scripts/test-selection-shadow.init.gradle
-    -PshadowProjects=all
     --stacktrace
     -PskipCodeStyle
 jobs:
@@ -133,11 +133,22 @@ jobs:
         with:
           pattern: test-index-*
           path: shards
-      - name: "🔗 Merge them"
+      - name: "🔗 One directory of the shards' indexes, and a merged file for the statistics"
         run: |
+          mkdir test-indexes
+          for shard in shards/*/; do
+            cp "${shard}test-index.json" "test-indexes/$(basename "$shard").json"
+          done
+          ls test-indexes
           python3 .github/scripts/test-selection-shadow-report.py merge-index --out test-index.json shards/*/test-index.json
           python3 .github/scripts/test-selection-shadow-report.py merge-times --out test-times.json shards/*/test-times.json
-      - name: "📤 Upload the index"
+      - name: "📤 Upload the shards' indexes"
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: test-indexes
+          path: test-indexes
+          if-no-files-found: error
+      - name: "📤 Upload the merged file and the class times"
         uses: actions/upload-artifact@v7.0.1
         with:
           name: test-index
@@ -171,7 +182,12 @@ jobs:
         with:
           # Decided by the step above; see .github/actions/gradle-cache-policy.
           cache-read-only: ${{ steps.gradle-cache-policy.outputs.read-only }}
-      - name: "📥 Download the index"
+      - name: "📥 Download the shards' indexes"
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: test-indexes
+          path: build/test-indexes
+      - name: "📥 Download the merged file and the class times"
         uses: actions/download-artifact@v8.0.1
         with:
           name: test-index
@@ -179,16 +195,35 @@ jobs:
       - name: "💰 Selections for the last commits of 8.0.x"
         run: >
           python3 .github/scripts/test-selection-shadow-real-changes.py savings
-          --index build/shadow/test-index.json
+          --index build/test-indexes
+          --stats-index build/shadow/test-index.json
           --ref apache/8.0.x
           --commits 100
           --times build/shadow/test-times.json
           --gradle-args "$GRADLE_SHADOW_ARGUMENTS"
           --out build/shadow/savings.json
+      - name: "⚖️ The same selections with the script's merged file, to compare the two merges"
+        run: |
+          GITHUB_STEP_SUMMARY=/dev/null python3 .github/scripts/test-selection-shadow-real-changes.py savings \
+              --index build/shadow/test-index.json --ref apache/8.0.x --commits 100 \
+              --times build/shadow/test-times.json --gradle-args "$GRADLE_SHADOW_ARGUMENTS" \
+              --out build/shadow/savings-script-merge.json > /dev/null
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json
+          a = json.load(open('build/shadow/savings.json'))['commits']
+          b = {r['commit']: r for r in json.load(open('build/shadow/savings-script-merge.json'))['commits']}
+          diff = [(r['commit'], r['mode'], r['selected'], b[r['commit']]['mode'], b[r['commit']]['selected'])
+                  for r in a if r['commit'] in b and (r['mode'], r['selected'], r.get('tasks')) != (b[r['commit']]['mode'], b[r['commit']]['selected'], b[r['commit']].get('tasks'))]
+          print('## The two merges compared\n')
+          print('Selections for the %d commits with the plugin merging the shards (a directory) and with the script\'s merged file: %d differ.' % (len(a), len(diff)))
+          for d in diff:
+              print('- `%s`: %s %d with the plugin, %s %d with the script' % d)
+          PY
       - name: "🐛 Selections for undone fixes"
         run: >
           python3 .github/scripts/test-selection-shadow-real-changes.py fixes
-          --index build/shadow/test-index.json
+          --index build/test-indexes
+          --stats-index build/shadow/test-index.json
           --base "$(git merge-base HEAD apache/8.0.x)"
           --commits 1500
           --limit 150
@@ -202,6 +237,7 @@ jobs:
           name: real-changes
           path: |
             build/shadow/savings.json
+            build/shadow/savings-script-merge.json
             build/shadow/fixes.json
           if-no-files-found: warn
   shadow:
@@ -214,26 +250,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # core: a planted bug in a class whose source file has another name, and an undone fix tested in two projects
+          # core: a planted bug in a class whose source file has another name
           - { change: misnamed-source-file, suite: core-projects, shard: 0, count: 1 }
-          - { change: revert-c4714bb1e0b, suite: core-projects, shard: 0, count: 1 }
-          # functional: undone fixes whose tests are functional tests
-          - { change: revert-50c9f845722, suite: functional, shard: 0, count: 2 } # url mappings: an included action's observation
-          - { change: revert-50c9f845722, suite: functional, shard: 1, count: 2 }
-          - { change: revert-97bbb161c8f, suite: functional, shard: 0, count: 2 } # url mappings: the requesting controller's name
-          - { change: revert-97bbb161c8f, suite: functional, shard: 1, count: 2 }
-          - { change: revert-7c69251c843, suite: functional, shard: 0, count: 2 } # datamapping: @NotTransactional on services
+          # functional: an AST transformation, and work an application does while it starts
+          - { change: revert-7c69251c843, suite: functional, shard: 0, count: 2 } # TransactionalTransform, @NotTransactional on services
           - { change: revert-7c69251c843, suite: functional, shard: 1, count: 2 }
-          # Hibernate 7: undone fixes in grails-data-hibernate7
-          - { change: revert-c8e59c0f9b3, suite: hibernate7, shard: 0, count: 3 } # hints of a sorted findWhere
-          - { change: revert-c8e59c0f9b3, suite: hibernate7, shard: 1, count: 3 }
-          - { change: revert-c8e59c0f9b3, suite: hibernate7, shard: 2, count: 3 }
-          - { change: revert-1d3db67f12f, suite: hibernate7, shard: 0, count: 3 } # the join of a later alias
-          - { change: revert-1d3db67f12f, suite: hibernate7, shard: 1, count: 3 }
-          - { change: revert-1d3db67f12f, suite: hibernate7, shard: 2, count: 3 }
-          - { change: revert-15dd183256e, suite: hibernate7, shard: 0, count: 3 } # count() ignores max and offset
-          - { change: revert-15dd183256e, suite: hibernate7, shard: 1, count: 3 }
-          - { change: revert-15dd183256e, suite: hibernate7, shard: 2, count: 3 }
+          - { change: revert-3a668ca0a6b, suite: functional, shard: 0, count: 2 } # GrailsModelConverter, the OpenAPI document
+          - { change: revert-3a668ca0a6b, suite: functional, shard: 1, count: 2 }
+          # Hibernate 7: an AST transformation
+          - { change: revert-c262e97a03d, suite: hibernate7, shard: 0, count: 3 } # HibernateEntityTransformation, @ManagedEntity ids
+          - { change: revert-c262e97a03d, suite: hibernate7, shard: 1, count: 3 }
+          - { change: revert-c262e97a03d, suite: hibernate7, shard: 2, count: 3 }
     env:
       CHANGE: ${{ matrix.change }}
       SUITE: ${{ matrix.suite }}
@@ -257,11 +284,11 @@ jobs:
         with:
           # Decided by the step above; see .github/actions/gradle-cache-policy.
           cache-read-only: ${{ steps.gradle-cache-policy.outputs.read-only }}
-      - name: "📥 Download the index"
+      - name: "📥 Download the shards' indexes"
         uses: actions/download-artifact@v8.0.1
         with:
-          name: test-index
-          path: build/shadow
+          name: test-indexes
+          path: build/test-indexes
       - name: "✏️ Apply the change"
         id: change
         run: |
@@ -276,7 +303,7 @@ jobs:
         run: >
           ./gradlew $GRADLE_SHADOW_ARGUMENTS
           selectTests
-          -Pgrails.test.index.file=build/shadow/test-index.json
+          -Pgrails.test.index.file=build/test-indexes
           -Pgrails.test.base=HEAD
       - name: "👥 Run the suite's tests in shadow mode"
         run: |

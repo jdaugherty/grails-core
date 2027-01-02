@@ -54,10 +54,9 @@ def load(path):
 
 
 def select(gradle_args, extra):
-    command = ['./gradlew', *shlex.split(gradle_args), 'selectTests', '--quiet', *extra]
     # one summary per selection would outgrow the job summary; this script writes its own
-    environment = {k: v for k, v in os.environ.items() if k not in ('GITHUB_STEP_SUMMARY', 'GITHUB_OUTPUT')}
-    result = subprocess.run(command, capture_output=True, text=True, env=environment)
+    command = ['./gradlew', *shlex.split(gradle_args), 'selectTests', '--quiet', '-Pgrails.test.githubActions=false', *extra]
+    result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0 or not os.path.isfile(SELECTION):
         sys.stderr.write(result.stdout[-4000:] + result.stderr[-4000:])
         raise RuntimeError('selectTests failed: %s' % ' '.join(command))
@@ -117,7 +116,7 @@ def category(selection, total):
 
 
 def savings(args):
-    index = load(args.index)
+    index = load(args.stats_index or args.index)
     total = index_total(index)
     times = load_times(args.times)
     total_seconds = sum(times.values())
@@ -218,7 +217,10 @@ def fix_candidates(base, count, dirs):
     for commit in git('rev-list', '--no-merges', '-n', str(count), base).split():
         names = git('diff', '--name-only', commit + '^', commit).split('\n')
         main = [n for n in names if '/src/main/' in n]
-        tests = [n for n in names if re.search(r'/src/(test|integration-test)/(groovy|java)/.+\.(groovy|java)$', n)]
+        # the test sources it added or changed that are still there at HEAD, the tests that fail without the fix
+        changed = git('diff', '--name-only', '--diff-filter=AM', commit + '^', commit).split('\n')
+        tests = [n for n in changed if re.search(r'/src/(test|integration-test)/(groovy|java)/.+\.(groovy|java)$', n)
+                 and os.path.isfile(n)]
         if not main or not tests:
             continue
         if not all(any(n.startswith(d) for d in dirs) for n in main):
@@ -232,7 +234,7 @@ def fix_candidates(base, count, dirs):
 
 
 def fixes(args):
-    index = load(args.index)
+    index = load(args.stats_index or args.index)
     total = index_total(index)
     times = load_times(args.times)
     total_seconds = sum(times.values())
@@ -318,6 +320,7 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
     s = commands.add_parser('savings')
+    s.add_argument('--stats-index', help='the index file the statistics read, when --index names a directory of shards')
     s.add_argument('--index', required=True)
     s.add_argument('--ref', required=True)
     s.add_argument('--commits', type=int, default=50)
@@ -325,6 +328,7 @@ def main():
     s.add_argument('--times')
     s.add_argument('--out', required=True)
     f = commands.add_parser('fixes')
+    f.add_argument('--stats-index', help='the index file the statistics read, when --index names a directory of shards')
     f.add_argument('--index', required=True)
     f.add_argument('--base', required=True)
     f.add_argument('--commits', type=int, default=400, help='how many commits below the base to look through')

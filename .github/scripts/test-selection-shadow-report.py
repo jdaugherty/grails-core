@@ -130,11 +130,19 @@ def row(args):
         failed_tests.update(task.get('failed') or [])
         ran_tests.update(executed)
 
+    report_all = report_selected = None
+    if shadow is not None and 'executedMillis' in shadow:
+        report_all = shadow['executedMillis'] / 1000.0
+        report_selected = shadow['wouldRunMillis'] / 1000.0
     result.update({
         'testClassesRun': run,
         'testClassesSelected': would_run,
-        'secondsAll': round(time_all, 1),
-        'secondsSelected': round(time_selected, 1),
+        # the shadow report's own durations where it has them, else the JUnit XML sums
+        'secondsAll': round(report_all if report_all is not None else time_all, 1),
+        'secondsSelected': round(report_selected if report_selected is not None else time_selected, 1),
+        'secondsFrom': 'shadow report' if report_all is not None else 'JUnit XML',
+        'junitSecondsAll': round(time_all, 1),
+        'junitSecondsSelected': round(time_selected, 1),
         'failedInside': caught,
         'escapes': escapes,
         'tasksRun': tasks_run,
@@ -187,6 +195,9 @@ def render(rows, detail=False):
             lines.append('**%s**: %s' % (r['change'], r.get('description') or ''))
             lines.append('')
             lines.append('- Reason: %s' % (r.get('reason') or '-'))
+            if r.get('secondsFrom') == 'shadow report':
+                lines.append('- Time from the shadow report: %.1f s selected of %.1f s; the JUnit XML reports of the same run: %.1f s of %.1f s'
+                             % (r.get('secondsSelected', 0), r.get('secondsAll', 0), r.get('junitSecondsSelected', 0), r.get('junitSecondsAll', 0)))
             for key, label in (('unindexedClasses', 'Modified classes no indexed test executes'),
                                ('escapes', 'Escapes (failed outside the selection)'),
                                ('failedInside', 'Failed inside the selection'),
@@ -212,7 +223,7 @@ def merge_rows(parts):
             by_change[r['change']] = dict(r, parts=[r.get('part')], fixTests=[dict(t) for t in r.get('fixTests') or []])
             continue
         merged['parts'].append(r.get('part'))
-        for key in ('testClassesRun', 'testClassesSelected', 'secondsAll', 'secondsSelected'):
+        for key in ('testClassesRun', 'testClassesSelected', 'secondsAll', 'secondsSelected', 'junitSecondsAll', 'junitSecondsSelected'):
             merged[key] = round(merged.get(key, 0) + r.get(key, 0), 1)
         for key in ('failedInside', 'escapes', 'tasksRun', 'tasksNotRun', 'tasksSelectionSkips'):
             merged[key] = (merged.get(key) or []) + (r.get(key) or [])
@@ -270,7 +281,8 @@ def merge_index(args):
     tasks = sorted({task for tasks in merged['tests'].values() for task in tasks})
     # a shard lists as unrecordable a class no test of its own executed; a test of another shard may have
     recorded = set(merged['classes']) | set(merged['tests'])
-    merged['unrecordable'] = {source: [c for c in declared if c not in recorded]
+    # as the index builder and TestIndex.merge do: a class whose outer class a test executed was recorded
+    merged['unrecordable'] = {source: [c for c in declared if outermost(c) not in recorded]
                               for source, declared in merged['unrecordable'].items()}
     merged['unrecordable'] = {source: declared for source, declared in merged['unrecordable'].items() if declared}
     for key in ('sources', 'unrecordable'):
