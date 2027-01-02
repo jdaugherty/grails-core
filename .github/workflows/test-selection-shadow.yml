@@ -17,12 +17,15 @@
 # that pull request and never runs in apache/grails-core: every job is skipped there, and it only reacts to
 # pushes to shadow/** branches of a fork, on the fork's own runners.
 #
-# 1. index:   runs the tests of SHADOW_PROJECTS under the recorder and builds the test index at the pushed commit.
-# 2. shadow:  one job per change. Applies the change to the working tree (undoing the main-source part of a real
-#             fix, or a planted bug), selects with the index against HEAD, runs every test of SHADOW_PROJECTS in
-#             shadow mode, and reports the test classes and class time the selection would have run and the
-#             failures outside it.
-# 3. summary: one table of every change.
+# 1. index:        runs the core tests (-PonlyCoreTests, what the "Build Grails-Core" jobs of gradle.yml run) under
+#                  the recorder in INDEX_SHARDS shards, with the per-project plugin on every project.
+# 2. merge-index:  one test index of the shards.
+# 3. real-changes: selections without running a test: for the last commits of apache/grails-core 8.0.x, and for
+#                  recent fixes whose main-source part is undone, whether their own tests are selected.
+# 4. shadow:       one job per change. Applies the change to the working tree (undoing the main-source part of a
+#                  real fix, or a planted bug), selects with the index against HEAD, runs every test of
+#                  SHADOW_PROJECTS in shadow mode, and reports what the selection would have run and missed.
+# 5. summary:      one table of every shadow run.
 name: "Test selection shadow run (fork only)"
 on:
   push:
@@ -34,23 +37,27 @@ concurrency:
 permissions:
   contents: read
 env:
-  # The projects whose tests are indexed and run in shadow mode: no containers, and together well under half an hour.
+  # The projects whose tests every shadow run runs: no containers, and together well under half an hour.
   SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web'
+  # The per-project plugin goes on every project, as in a build that adopts it: see the init script.
   GRADLE_SHADOW_ARGUMENTS: >-
     --init-script .github/scripts/test-selection-shadow.init.gradle
+    -PshadowProjects=all
     --stacktrace
     -PskipCodeStyle
 jobs:
   index:
-    name: "Build the test index"
+    name: "Build the test index (shard ${{ matrix.shard }})"
     if: ${{ github.repository != 'apache/grails-core' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [ 0, 1, 2 ]
     steps:
       - name: "📥 Checkout repository"
         uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
       - name: "☕️ Setup JDK"
         uses: actions/setup-java@v6.1.0
         with:
@@ -64,12 +71,14 @@ jobs:
         with:
           # Decided by the step above; see .github/actions/gradle-cache-policy.
           cache-read-only: ${{ steps.gradle-cache-policy.outputs.read-only }}
-      - name: "🗂️ Run the tests under the recorder and build the index"
+      - name: "🗂️ Run the core tests under the recorder and build the index"
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
-          tasks=$(tr ',' '\n' <<< "$SHADOW_PROJECTS" | sed 's/$/:test/' | tr '\n' ' ')
           set +e
           # shellcheck disable=SC2086
-          ./gradlew $GRADLE_SHADOW_ARGUMENTS -PshadowProjects="$SHADOW_PROJECTS" $tasks -Pgrails.test.index --continue
+          ./gradlew $GRADLE_SHADOW_ARGUMENTS testShard -PonlyCoreTests -PtestShardCount=3 -PtestShardIndex="$SHARD" \
+              -Pgrails.test.index --continue
           status=$?
           set -e
           if [[ ! -s build/test-index.json ]]; then
@@ -77,25 +86,99 @@ jobs:
             exit 1
           fi
           if [[ $status -ne 0 ]]; then
-            echo "::warning::Tests failed in the indexing run; the index still records what every test class executed"
+            echo "::warning::The indexing run of shard ${SHARD} failed (exit status ${status}); the index still records what every test class that ran executed"
           fi
-          {
-            echo "## Test index"
-            echo
-            echo "- Commit: $(jq -r .commit build/test-index.json)"
-            echo "- Projects: ${SHADOW_PROJECTS}"
-            echo "- Test classes: $(jq '.tests | length' build/test-index.json), classes they execute: $(jq '.classes | length' build/test-index.json), startup tests: $(jq '.startupTests | length' build/test-index.json)"
-            echo "- Indexing run exit status: ${status}"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Indexing run of shard ${SHARD}: exit status ${status}" >> "$GITHUB_STEP_SUMMARY"
+      - name: "📤 Upload the index of the shard"
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: test-index-shard-${{ matrix.shard }}
+          path: build/test-index.json
+          if-no-files-found: error
+  merge-index:
+    name: "Merge the test index"
+    needs: [ index ]
+    if: ${{ github.repository != 'apache/grails-core' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v7.0.1
+        with:
+          sparse-checkout: .github
+      - name: "📥 Download the shards' indexes"
+        uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: test-index-shard-*
+          path: shards
+      - name: "🔗 Merge them"
+        run: python3 .github/scripts/test-selection-shadow-report.py merge-index --out test-index.json shards/*/test-index.json
       - name: "📤 Upload the index"
         uses: actions/upload-artifact@v7.0.1
         with:
           name: test-index
-          path: build/test-index.json
+          path: test-index.json
           if-no-files-found: error
+  real-changes:
+    name: "Selections for real changes"
+    needs: [ merge-index ]
+    if: ${{ github.repository != 'apache/grails-core' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: "📥 Checkout repository"
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: "📥 Fetch 8.0.x of apache/grails-core"
+        run: git fetch --no-tags https://github.com/apache/grails-core.git +refs/heads/8.0.x:refs/remotes/apache/8.0.x
+      - name: "☕️ Setup JDK"
+        uses: actions/setup-java@v6.1.0
+        with:
+          distribution: liberica
+          java-version: 21
+      - name: "🗄️ Decide the Gradle cache mode"
+        id: gradle-cache-policy
+        uses: ./.github/actions/gradle-cache-policy
+      - name: "🐘 Setup Gradle"
+        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+        with:
+          # Decided by the step above; see .github/actions/gradle-cache-policy.
+          cache-read-only: ${{ steps.gradle-cache-policy.outputs.read-only }}
+      - name: "📥 Download the index"
+        uses: actions/download-artifact@v8.0.1
+        with:
+          name: test-index
+          path: build/shadow
+      - name: "💰 Selections for the last commits of 8.0.x"
+        run: >
+          python3 .github/scripts/test-selection-shadow-real-changes.py savings
+          --index build/shadow/test-index.json
+          --ref apache/8.0.x
+          --commits 100
+          --gradle-args "$GRADLE_SHADOW_ARGUMENTS"
+          --out build/shadow/savings.json
+      - name: "🐛 Selections for undone fixes"
+        run: >
+          python3 .github/scripts/test-selection-shadow-real-changes.py fixes
+          --index build/shadow/test-index.json
+          --base "$(git merge-base HEAD apache/8.0.x)"
+          --commits 800
+          --limit 60
+          --gradle-args "$GRADLE_SHADOW_ARGUMENTS"
+          --out build/shadow/fixes.json
+      - name: "📤 Upload the selections"
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: real-changes
+          path: |
+            build/shadow/savings.json
+            build/shadow/fixes.json
+          if-no-files-found: warn
   shadow:
     name: "Shadow run (${{ matrix.change }})"
-    needs: [ index ]
+    needs: [ merge-index ]
     if: ${{ github.repository != 'apache/grails-core' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -108,6 +191,10 @@ jobs:
           - revert-c4714bb1e0b # grails-web-common: GrailsWebRequest, tested in grails-test-suite-web and grails-async
           - revert-6e208ff3b85 # grails-i18n: I18nEnvironmentPostProcessor
           - revert-49fda504e8a # grails-datastore-core: ConfigurationBuilder
+          - revert-4a34bcddc30 # grails-bootstrap: NavigableMap, which grails-core's config builds on
+          - revert-9d98736a2e1 # grails-core: config lists
+          - revert-628fb25fddf # grails-core: property source lists
+          - revert-f3380ea9d8f # grails-i18n: message basenames
           # a planted bug in a class whose source file has another name
           - misnamed-source-file
     env:
@@ -148,7 +235,6 @@ jobs:
       - name: "🎯 Select the tests for the change"
         run: >
           ./gradlew $GRADLE_SHADOW_ARGUMENTS
-          -PshadowProjects="$SHADOW_PROJECTS"
           selectTests
           -Pgrails.test.index.file=build/shadow/test-index.json
           -Pgrails.test.base=HEAD
@@ -157,7 +243,7 @@ jobs:
           tasks=$(tr ',' '\n' <<< "$SHADOW_PROJECTS" | sed 's/$/:test/' | tr '\n' ' ')
           # a change that breaks tests fails this build; the report below says whether the selection held them
           # shellcheck disable=SC2086
-          ./gradlew $GRADLE_SHADOW_ARGUMENTS -PshadowProjects="$SHADOW_PROJECTS" $tasks \
+          ./gradlew $GRADLE_SHADOW_ARGUMENTS $tasks \
               -Pgrails.test.selection=build/test-selection.json -Pgrails.test.selection.shadow --continue \
             || echo "::notice::Tests failed in the shadow run of ${CHANGE}"
       - name: "📊 Report"
@@ -185,7 +271,7 @@ jobs:
           if-no-files-found: warn
   summary:
     name: "Summary"
-    needs: [ index, shadow ]
+    needs: [ merge-index, shadow ]
     if: ${{ !cancelled() && github.repository != 'apache/grails-core' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -202,4 +288,4 @@ jobs:
       - name: "📊 One table of every change"
         run: >
           python3 .github/scripts/test-selection-shadow-report.py table --rows rows
-          --header "Projects: \`${SHADOW_PROJECTS}\`. Class time is the sum of the test classes' own durations from the JUnit reports, without Gradle, compilation or JVM start-up."
+          --header "Shadow runs run the tests of \`${SHADOW_PROJECTS}\`; the index holds the core tests. Class time is the sum of the test classes' own durations from the JUnit reports, without Gradle, compilation or JVM start-up."

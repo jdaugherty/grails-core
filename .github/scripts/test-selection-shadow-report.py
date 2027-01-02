@@ -22,6 +22,7 @@ row:   reads what one shadow run left (the selection, the shadow report, the lay
        writes one row: test classes selected against run, the summed class times of both, the failures inside and
        outside the selection, and for a reverted fix whether its tests were selected.
 table: renders the rows of every run as one Markdown table.
+merge-index: merges the indexes of shards that ran different test tasks at the same commit into one.
 
 The times are the sums of the test classes' own durations from the JUnit XML reports, not wall-clock time: they
 leave out Gradle, compilation and JVM start-up, and the forks run in parallel.
@@ -211,6 +212,39 @@ def table(args):
     return 0
 
 
+def merge_index(args):
+    merged = {'version': 1, 'commit': None, 'built': None, 'tests': {}, 'classes': {}, 'startupTests': []}
+    startup = set()
+    lines = ['## Test index', '', '| Shard | Test classes | Classes | Startup tests |', '|---|---|---|---|']
+    for path in sorted(args.shards):
+        index = load(path)
+        if merged['commit'] not in (None, index['commit']):
+            raise SystemExit('%s was built from %s, not %s' % (path, index['commit'], merged['commit']))
+        merged['commit'] = index['commit']
+        merged['built'] = max(filter(None, [merged['built'], index.get('built')]))
+        for test, tasks in index['tests'].items():
+            merged['tests'][test] = sorted(set(merged['tests'].get(test, [])) | set(tasks))
+        for name, tests in index['classes'].items():
+            merged['classes'][name] = sorted(set(merged['classes'].get(name, [])) | set(tests))
+        startup.update(index.get('startupTests') or [])
+        lines.append('| `%s` | %d | %d | %d |' % (os.path.relpath(path), len(index['tests']), len(index['classes']),
+                                                len(index.get('startupTests') or [])))
+    merged['startupTests'] = sorted(startup)
+    with open(args.out, 'w', encoding='utf-8') as f:
+        json.dump(merged, f)
+    tasks = sorted({task for tasks in merged['tests'].values() for task in tasks})
+    lines.append('| merged | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests'])))
+    lines += ['', '- Commit: `%s`' % merged['commit'], '- Test tasks: %d' % len(tasks),
+              '', '<details><summary>Test tasks</summary>', '', ' '.join('`%s`' % t for t in tasks), '', '</details>']
+    markdown = '\n'.join(lines)
+    print(markdown)
+    summary = os.environ.get('GITHUB_STEP_SUMMARY')
+    if summary:
+        with open(summary, 'a', encoding='utf-8') as f:
+            f.write(markdown + '\n')
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='command', required=True)
@@ -227,8 +261,11 @@ def main():
     t = commands.add_parser('table')
     t.add_argument('--rows', required=True)
     t.add_argument('--header', default='')
+    m = commands.add_parser('merge-index')
+    m.add_argument('--out', required=True)
+    m.add_argument('shards', nargs='+')
     args = parser.parse_args()
-    return row(args) if args.command == 'row' else table(args)
+    return {'row': row, 'table': table, 'merge-index': merge_index}[args.command](args)
 
 
 if __name__ == '__main__':

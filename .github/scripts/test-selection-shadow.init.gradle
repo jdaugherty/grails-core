@@ -20,7 +20,8 @@
 //
 // The pull request applies the aggregate plugin to the root project, but the per-project plugin only to its
 // example application. This script applies the per-project plugin to the projects named in
-// -PshadowProjects (comma or space separated paths), as a build that adopts the plugin would, and sets two
+// -PshadowProjects (comma or space separated paths, or all for every project below the root but the recorder's
+// own, whose tests stand in for the JaCoCo agent), as a build that adopts the plugin would, and sets two
 // documented settings of the testSelection extension for them:
 //  - recorder: this build's recorder project, because the recorder's default coordinates are not published;
 //  - includes: the framework's own packages, so that a test is credited with the classes of the other
@@ -39,8 +40,10 @@ gradle.rootProject { Project root ->
     // after the root build script has applied the aggregate plugin, whose classes the projects below then see,
     // and before the projects below are evaluated
     root.afterEvaluate {
-        shadowProjects.each { String path ->
-            Project project = root.project(path)
+        List<Project> projects = shadowProjects == ['all']
+                ? root.subprojects.findAll { Project project -> project.path != ':grails-testing-support-test-index' } as List<Project>
+                : shadowProjects.collect { String path -> root.project(path) }
+        projects.each { Project project ->
             project.pluginManager.apply('org.apache.grails.gradle.grails-test-selection')
             project.extensions.configure('testSelection') { selection ->
                 selection.recorder.set(root.project(':grails-testing-support-test-index'))
