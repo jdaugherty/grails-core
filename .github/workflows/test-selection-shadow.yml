@@ -29,6 +29,10 @@
 #                  part of a real fix, or a planted bug), selects with the index against HEAD, runs the tests of the
 #                  change's suite in shadow mode, and reports what the selection would have run and missed.
 # 5. summary:      one table of every change, its shards added up.
+#
+# REUSE_INDEX_FROM_RUN names an earlier run of this workflow whose index the shadow runs use; the index, merge-index
+# and real-changes jobs are then skipped. Its index commit is then an ancestor of HEAD, and HEAD may differ from it only
+# by files a selection ignores (this workflow and its scripts under .github).
 name: "Test selection shadow run (fork only)"
 on:
   push:
@@ -39,18 +43,37 @@ concurrency:
   cancel-in-progress: true
 permissions:
   contents: read
+  # to download the index of the run REUSE_INDEX_FROM_RUN names
+  actions: read
 env:
   # The projects whose tests the shadow runs of the core changes run: no containers, well under half an hour.
   SHADOW_PROJECTS: ':grails-bootstrap,:grails-core,:grails-web-common,:grails-i18n,:grails-datastore-core,:grails-async,:grails-test-suite-web,:grails-web-mvc,:grails-web-url-mappings,:grails-datamapping-core'
   # The init script only keeps the JUnit XML reports on, for the class times of the indexing run.
+  # empty: build the index in this run
+  REUSE_INDEX_FROM_RUN: '53250524241'
   GRADLE_SHADOW_ARGUMENTS: >-
     --init-script .github/scripts/test-selection-shadow.init.gradle
     --stacktrace
     -PskipCodeStyle
 jobs:
+  setup:
+    name: "Which index"
+    if: ${{ github.repository != 'apache/grails-core' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      reuse: ${{ steps.reuse.outputs.run }}
+    steps:
+      - id: reuse
+        run: |
+          echo "run=${REUSE_INDEX_FROM_RUN}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$REUSE_INDEX_FROM_RUN" ]]; then
+            echo "The shadow runs use the index of run ${REUSE_INDEX_FROM_RUN}" >> "$GITHUB_STEP_SUMMARY"
+          fi
   index:
     name: "Build the test index (${{ matrix.suite }} ${{ matrix.shard }})"
-    if: ${{ github.repository != 'apache/grails-core' }}
+    needs: [ setup ]
+    if: ${{ github.repository != 'apache/grails-core' && needs.setup.outputs.reuse == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
@@ -119,9 +142,9 @@ jobs:
           if-no-files-found: warn
   merge-index:
     name: "Merge the test index"
-    needs: [ index ]
+    needs: [ setup, index ]
     # a suite whose indexing fails leaves its tests out of the index; the others still make one
-    if: ${{ !cancelled() && github.repository != 'apache/grails-core' }}
+    if: ${{ !cancelled() && github.repository != 'apache/grails-core' && needs.setup.result == 'success' && needs.setup.outputs.reuse == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -160,7 +183,7 @@ jobs:
   real-changes:
     name: "Selections for real changes"
     needs: [ merge-index ]
-    if: ${{ !cancelled() && needs.merge-index.result == 'success' && github.repository != 'apache/grails-core' }}
+    if: ${{ !cancelled() && github.repository != 'apache/grails-core' && needs.merge-index.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -243,8 +266,8 @@ jobs:
           if-no-files-found: warn
   shadow:
     name: "Shadow run (${{ matrix.change }}, ${{ matrix.suite }} ${{ matrix.shard }})"
-    needs: [ merge-index ]
-    if: ${{ !cancelled() && needs.merge-index.result == 'success' && github.repository != 'apache/grails-core' }}
+    needs: [ setup, merge-index ]
+    if: ${{ !cancelled() && github.repository != 'apache/grails-core' && needs.setup.result == 'success' && (needs.merge-index.result == 'success' || needs.setup.outputs.reuse != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     strategy:
@@ -290,9 +313,12 @@ jobs:
         with:
           name: test-indexes
           path: build/test-indexes
+          run-id: ${{ needs.setup.outputs.reuse || github.run_id }}
+          github-token: ${{ github.token }}
       - name: "✏️ Apply the change"
         id: change
         run: |
+          mkdir -p build/shadow
           .github/scripts/test-selection-shadow-change.sh "$SHADOW_CHANGE" build/shadow/fix-tests.txt
           if [[ "$SHADOW_CHANGE" == revert-* ]]; then
             description="Undo the main-source part of ${SHADOW_CHANGE#revert-}: $(git log -1 --format=%s "${SHADOW_CHANGE#revert-}")"
@@ -342,8 +368,8 @@ jobs:
           if-no-files-found: warn
   summary:
     name: "Summary"
-    needs: [ merge-index, shadow ]
-    if: ${{ !cancelled() && github.repository != 'apache/grails-core' }}
+    needs: [ setup, shadow ]
+    if: ${{ !cancelled() && github.repository != 'apache/grails-core' && needs.setup.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
