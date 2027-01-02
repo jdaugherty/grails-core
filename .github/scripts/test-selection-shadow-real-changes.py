@@ -225,9 +225,10 @@ def fix_candidates(base, count, dirs):
             continue
         if not all(any(n.startswith(d) for d in dirs) for n in main):
             continue
-        fix_tests = sorted({re.sub(r'^.*/src/[^/]+/(groovy|java)/', '', t).rsplit('.', 1)[0].replace('/', '.')
+        # (test class, its source file): two projects can have a test class of the same name
+        fix_tests = sorted({(re.sub(r'^.*/src/[^/]+/(groovy|java)/', '', t).rsplit('.', 1)[0].replace('/', '.'), t)
                             for t in tests if any(t.startswith(d) for d in dirs)})
-        fix_tests = [t for t in fix_tests if t.endswith(TEST_SUFFIXES)]
+        fix_tests = [(name, source) for name, source in fix_tests if name.endswith(TEST_SUFFIXES)]
         if fix_tests:
             candidates.append((commit, fix_tests))
     return candidates
@@ -240,7 +241,18 @@ def fixes(args):
     total_seconds = sum(times.values())
     # the layout of the group, for the indexed projects' directories
     select(args.gradle_args, ['-Pgrails.test.index.file=' + args.index, '-Pgrails.test.base=HEAD'])
-    dirs = indexed_dirs(index, load(LAYOUT))
+    layout = load(LAYOUT)
+    dirs = indexed_dirs(index, layout)
+
+    def test_tasks(source):
+        return [task['path'] for project in layout.get('projects', []) for task in project.get('testTasks', [])
+                if any(source.startswith(d.rstrip('/') + '/') for d in task.get('sourceDirs', []))]
+
+    def is_selected(selection, name, source):
+        # in a task that runs the file's source directory; by name alone when no task of the layout runs it
+        tasks = test_tasks(source)
+        chosen = selection.get('tasks') or {}
+        return any(name in chosen.get(task, []) for task in tasks) if tasks else any(name in t for t in chosen.values())
     tree = git('status', '--porcelain', '--untracked-files=no')
     rows = []
     for commit, fix_tests in fix_candidates(args.base, args.commits, dirs):
@@ -265,7 +277,9 @@ def fixes(args):
             'category': category(selection, total),
             'selected': selected_count(selection) if not full else total,
             'seconds': round(selected_seconds(selection, times, total_seconds), 1),
-            'fixTests': {t: full or t in selected for t in fix_tests},
+            'fixTests': {'%s (%s)' % (name, source.split('/src/')[0]) if sum(1 for n, _ in fix_tests if n == name) > 1 else name:
+                         full or is_selected(selection, name, source) for name, source in fix_tests},
+            'tasks': selection.get('tasks') if not full else None,
             'unindexedClasses': selection.get('unindexedClasses') or [],
         })
         r = rows[-1]
