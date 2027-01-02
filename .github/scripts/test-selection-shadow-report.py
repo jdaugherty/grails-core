@@ -213,9 +213,9 @@ def table(args):
 
 
 def merge_index(args):
-    merged = {'version': 1, 'commit': None, 'built': None, 'tests': {}, 'classes': {}, 'startupTests': []}
+    merged = {'version': 1, 'commit': None, 'built': None, 'tests': {}, 'classes': {}, 'startupTests': [], 'sources': {}}
     startup = set()
-    lines = ['## Test index', '', '| Shard | Test classes | Classes | Startup tests |', '|---|---|---|---|']
+    lines = ['## Test index', '', '| Shard | Test classes | Classes | Startup tests | Source files |', '|---|---|---|---|---|']
     for path in sorted(args.shards):
         index = load(path)
         if merged['commit'] not in (None, index['commit']):
@@ -227,13 +227,18 @@ def merge_index(args):
         for name, tests in index['classes'].items():
             merged['classes'][name] = sorted(set(merged['classes'].get(name, [])) | set(tests))
         startup.update(index.get('startupTests') or [])
-        lines.append('| `%s` | %d | %d | %d |' % (os.path.relpath(path), len(index['tests']), len(index['classes']),
-                                                len(index.get('startupTests') or [])))
+        for source, declared in (index.get('sources') or {}).items():
+            merged['sources'][source] = sorted(set(merged['sources'].get(source, [])) | set(declared))
+        lines.append('| `%s` | %d | %d | %d | %d |' % (os.path.relpath(path), len(index['tests']), len(index['classes']),
+                                                     len(index.get('startupTests') or []), len(index.get('sources') or {})))
     merged['startupTests'] = sorted(startup)
     with open(args.out, 'w', encoding='utf-8') as f:
         json.dump(merged, f)
     tasks = sorted({task for tasks in merged['tests'].values() for task in tasks})
-    lines.append('| merged | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests'])))
+    if not merged['sources']:
+        del merged['sources']  # an index of a plugin version without the key
+    lines.append('| merged | %d | %d | %d | %d |' % (len(merged['tests']), len(merged['classes']), len(merged['startupTests']),
+                                                  len(merged.get('sources') or {})))
     lines += ['', '- Commit: `%s`' % merged['commit'], '- Test tasks: %d' % len(tasks),
               '', '<details><summary>Test tasks</summary>', '', ' '.join('`%s`' % t for t in tasks), '', '</details>']
     markdown = '\n'.join(lines)
