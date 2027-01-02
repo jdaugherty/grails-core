@@ -66,10 +66,11 @@ jobs:
           - { suite: hibernate7, shard: 0, count: 3 }
           - { suite: hibernate7, shard: 1, count: 3 }
           - { suite: hibernate7, shard: 2, count: 3 }
+    # prefixed: a test that reads the environment through Spring's relaxed binding sees COUNT as the property count
     env:
-      SUITE: ${{ matrix.suite }}
-      SHARD: ${{ matrix.shard }}
-      COUNT: ${{ matrix.count }}
+      SHADOW_SUITE: ${{ matrix.suite }}
+      SHADOW_SHARD: ${{ matrix.shard }}
+      SHADOW_SHARD_COUNT: ${{ matrix.count }}
     steps:
       - name: "📥 Checkout repository"
         uses: actions/checkout@v7.0.1
@@ -88,23 +89,23 @@ jobs:
           cache-read-only: ${{ steps.gradle-cache-policy.outputs.read-only }}
       - name: "🗂️ Run the suite's tests under the recorder and build the index"
         run: |
-          tasks=$(.github/scripts/test-selection-shadow-tasks.sh "$SUITE" "$SHARD" "$COUNT")
+          tasks=$(.github/scripts/test-selection-shadow-tasks.sh "$SHADOW_SUITE" "$SHADOW_SHARD" "$SHADOW_SHARD_COUNT")
           start=$(date +%s)
           set +e
           # shellcheck disable=SC2086
           ./gradlew $GRADLE_SHADOW_ARGUMENTS $tasks -Pgrails.test.index --continue
           status=$?
           set -e
-          echo "{\"suite\": \"${SUITE}\", \"shard\": ${SHARD}, \"seconds\": $(( $(date +%s) - start )), \"status\": ${status}}" \
+          echo "{\"suite\": \"${SHADOW_SUITE}\", \"shard\": ${SHADOW_SHARD}, \"seconds\": $(( $(date +%s) - start )), \"status\": ${status}}" \
               > build/test-index-timing.json
           if [[ ! -s build/test-index.json ]]; then
             echo "::error::The indexing run wrote no build/test-index.json"
             exit 1
           fi
           if [[ $status -ne 0 ]]; then
-            echo "::warning::The indexing run of ${SUITE} shard ${SHARD} failed (exit status ${status}); the index still records what every test class that ran executed"
+            echo "::warning::The indexing run of ${SHADOW_SUITE} shard ${SHADOW_SHARD} failed (exit status ${status}); the index still records what every test class that ran executed"
           fi
-          echo "Indexing run of ${SUITE} shard ${SHARD}: exit status ${status}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Indexing run of ${SHADOW_SUITE} shard ${SHADOW_SHARD}: exit status ${status}" >> "$GITHUB_STEP_SUMMARY"
           python3 .github/scripts/test-selection-shadow-report.py times --index build/test-index.json --out build/test-times.json
       - name: "📤 Upload the index of the shard"
         if: ${{ !cancelled() }}
@@ -262,10 +263,10 @@ jobs:
           - { change: revert-c262e97a03d, suite: hibernate7, shard: 1, count: 3 }
           - { change: revert-c262e97a03d, suite: hibernate7, shard: 2, count: 3 }
     env:
-      CHANGE: ${{ matrix.change }}
-      SUITE: ${{ matrix.suite }}
-      SHARD: ${{ matrix.shard }}
-      COUNT: ${{ matrix.count }}
+      SHADOW_CHANGE: ${{ matrix.change }}
+      SHADOW_SUITE: ${{ matrix.suite }}
+      SHADOW_SHARD: ${{ matrix.shard }}
+      SHADOW_SHARD_COUNT: ${{ matrix.count }}
     steps:
       - name: "📥 Checkout repository"
         uses: actions/checkout@v7.0.1
@@ -292,9 +293,9 @@ jobs:
       - name: "✏️ Apply the change"
         id: change
         run: |
-          .github/scripts/test-selection-shadow-change.sh "$CHANGE" build/shadow/fix-tests.txt
-          if [[ "$CHANGE" == revert-* ]]; then
-            description="Undo the main-source part of ${CHANGE#revert-}: $(git log -1 --format=%s "${CHANGE#revert-}")"
+          .github/scripts/test-selection-shadow-change.sh "$SHADOW_CHANGE" build/shadow/fix-tests.txt
+          if [[ "$SHADOW_CHANGE" == revert-* ]]; then
+            description="Undo the main-source part of ${SHADOW_CHANGE#revert-}: $(git log -1 --format=%s "${SHADOW_CHANGE#revert-}")"
           else
             description="Planted bug: $(git diff --name-only | head -1)"
           fi
@@ -307,24 +308,24 @@ jobs:
           -Pgrails.test.base=HEAD
       - name: "👥 Run the suite's tests in shadow mode"
         run: |
-          tasks=$(.github/scripts/test-selection-shadow-tasks.sh "$SUITE" "$SHARD" "$COUNT")
+          tasks=$(.github/scripts/test-selection-shadow-tasks.sh "$SHADOW_SUITE" "$SHADOW_SHARD" "$SHADOW_SHARD_COUNT")
           # a change that breaks tests fails this build; the report below says whether the selection held them
           # shellcheck disable=SC2086
           ./gradlew $GRADLE_SHADOW_ARGUMENTS $tasks \
               -Pgrails.test.selection=build/test-selection.json -Pgrails.test.selection.shadow --continue \
-            || echo "::notice::Tests failed in the shadow run of ${CHANGE}"
+            || echo "::notice::Tests failed in the shadow run of ${SHADOW_CHANGE}"
       - name: "📊 Report"
         if: ${{ !cancelled() }}
         env:
-          DESCRIPTION: ${{ steps.change.outputs.description }}
+          SHADOW_DESCRIPTION: ${{ steps.change.outputs.description }}
         run: |
           expected=""
-          if [[ "$SUITE" == core-projects ]]; then
+          if [[ "$SHADOW_SUITE" == core-projects ]]; then
             expected=$(.github/scripts/test-selection-shadow-tasks.sh core-projects)
           fi
           python3 .github/scripts/test-selection-shadow-report.py row \
-              --change "$CHANGE" --part "${SUITE}-${SHARD}" --description "$DESCRIPTION" --tasks "$expected" \
-              --expected-tests build/shadow/fix-tests.txt --out "build/shadow/row-${CHANGE}--${SUITE}-${SHARD}.json"
+              --change "$SHADOW_CHANGE" --part "${SHADOW_SUITE}-${SHADOW_SHARD}" --description "$SHADOW_DESCRIPTION" --tasks "$expected" \
+              --expected-tests build/shadow/fix-tests.txt --out "build/shadow/row-${SHADOW_CHANGE}--${SHADOW_SUITE}-${SHADOW_SHARD}.json"
       - name: "📤 Upload the selection and the shadow report"
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7.0.1
@@ -358,7 +359,7 @@ jobs:
       - name: "📊 One table of every change"
         run: >
           python3 .github/scripts/test-selection-shadow-report.py table --rows rows --out shadow-rows.json
-          --header "Core changes run the tests of \`${SHADOW_PROJECTS}\`; functional and Hibernate 7 changes run their whole suite, in shards, added up here. Class time is the sum of the test classes' own durations from the JUnit reports, without Gradle, compilation or JVM start-up."
+          --header "Core changes run the tests of \`${SHADOW_PROJECTS}\`; functional and Hibernate 7 changes run their whole suite, in shards, added up here. Time is the test classes' own durations from the shadow report (each row's details give the JUnit XML sums beside it), without Gradle, compilation or JVM start-up."
       - name: "📤 Upload the table"
         uses: actions/upload-artifact@v7.0.1
         with:
