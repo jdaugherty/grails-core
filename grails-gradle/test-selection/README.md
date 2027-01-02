@@ -276,13 +276,14 @@ build; absolute paths work too.
 | Property | Effect |
 |---|---|
 | `-Pgrails.test.index` | Indexing run. Present, and not `false`, to enable. |
-| `-Pgrails.test.index.file=<file>` | The test index `selectTests` uses. Without it, with no value or with `true`: `build/test-index.json` of the aggregator. With `false`: none. Without an index, or when the file does not exist, everything is selected. |
+| `-Pgrails.test.index.file=<file>` | The test index `selectTests` uses: a file, or a directory whose index files (`*.json`) are the shards of one indexing run, which are merged (see [Indexes built in shards](#indexes-built-in-shards)). Without it, with no value or with `true`: `build/test-index.json` of the aggregator. With `false`: none. Without an index, or when the file does not exist, everything is selected. |
 | `-Pgrails.test.base=<ref>` | The ref a change is compared with. Default: the target of `origin/HEAD`, else `origin/main`. |
 | `-Pgrails.test.branch=<name>` | The name of the branch being built, for `alwaysFullBranches`. Default: the checkout's current branch (none for a detached HEAD). A `refs/heads/` prefix is removed. |
 | `-Pgrails.test.changedFiles=<file>` | A list of changed files that replaces git; see [Without git](#without-git). |
 | `-Pgrails.test.selection=<file>` | The selection the test tasks apply. With no value, or with `true`: `build/test-selection.json` of each project's own aggregator, which is what a build with several groups needs. Without it, or with `false`: none. |
 | `-Pgrails.test.selection.units=false` | Unit test tasks are left out of the selection and run whole. |
 | `-Pgrails.test.selection.shadow` | Shadow mode: with `-Pgrails.test.selection`, every test runs and the selection is only recorded. Present, and not `false`, to enable. |
+| `-Pgrails.test.githubActions=false` | Nothing is written to the GitHub Actions job summary and step outputs, for a tool that runs `selectTests` or `testSelectionShadowReport` more than once in a job. |
 
 The testSelection extension
 ---------------------------
@@ -311,7 +312,7 @@ testSelection {
 
 | Setting | Default | Read from | Meaning |
 |---|---|---|---|
-| `indexFile` | `-Pgrails.test.index.file`, else `build/test-index.json` of the aggregator | aggregator | The test index `selectTests` selects with. |
+| `indexFile` | `-Pgrails.test.index.file`, else `build/test-index.json` of the aggregator | aggregator | The test index `selectTests` selects with, or a directory of the indexes of the shards of one indexing run. |
 | `baseRef` | `-Pgrails.test.base`, else the target of `origin/HEAD`, else `origin/main` | aggregator | The ref a change is compared with. |
 | `candidateBaseRefs` | `[]` | aggregator | `git for-each-ref` patterns of further refs a branch may have been cut from, such as `refs/remotes/origin/release`. See [Finding the base](#finding-the-base). |
 | `branch` | `-Pgrails.test.branch`, else the current branch | aggregator | The branch being built. |
@@ -330,7 +331,7 @@ testSelection {
 | `nonRunnablePrefixes` | `['Abstract', 'Base']` | aggregator | Simple-name prefixes of a test base class. |
 | `sourceExtensions` | `['groovy', 'java']` | aggregator | Extensions of the source files the rules match to the classes compiled from them. |
 | `unmappedFiles` | `FULL_RUN` | aggregator | `FULL_RUN`: a file no rule maps selects everything. `REPORT`: the selection stays selective and lists the file for a later step. |
-| `githubActions` | `true` | aggregator | Write the job summary and step outputs when running in GitHub Actions. |
+| `githubActions` | `true`, or `-Pgrails.test.githubActions=false` | aggregator | Write the job summary and step outputs when running in GitHub Actions. |
 | `aggregator` | the nearest project at or above this one that applies an aggregate plugin, else the root project | each | The path of the aggregator of the project's group; see [One group or several](#one-group-or-several). A project whose aggregator applies no aggregate plugin is in no group. |
 | `includes` | `[]`: derived, see below | each | JaCoCo include patterns of an indexing run: the classes whose execution the index records. `['*']` is every class. |
 | `recorder` | `org.apache.grails.testing:grails-testing-support-test-index:<plugin version>` | each | The recorder put on the test runtime classpath of an indexing run; any dependency notation. |
@@ -342,11 +343,13 @@ and `layoutContribution { ProjectLayoutCapture capture -> }`, which adds to the 
 [Adding a framework's conventions](#adding-a-frameworks-conventions)).
 
 When `includes` is empty, the package roots of the project's source directories are used, cut to two segments:
-`com/acme/store/Book.groovy` gives `com.acme.*`. That usually also covers the projects it depends on, which share the
-organisation's prefix. A one-segment package gives itself (`app.*`), a class in the default package its own name, and
-a project without sources every class. Set `includes` when the tests execute classes outside those roots that should
-be indexed (framework classes, other organisations' packages), or to keep third-party classes that share the prefix
-out.
+`com/acme/store/Book.groovy` gives `com.acme.*`. A one-segment package gives itself (`app.*`), a class in the default
+package its own name, and a project without sources every class. When a test task runs, the roots of the build's own
+classes on its classpath are added, cut the same way: the class directories and jars below the build's root directory,
+which are those of the projects the tests depend on. So a test of an application records the classes of a library of
+the build whose packages share no root with the application's. Set `includes` when the tests execute classes of other
+builds that should be indexed (framework classes, other organisations' packages), or to keep third-party classes that
+share a root out.
 
 Path patterns are Ant-style globs relative to the root directory: `*` within one path segment, `?` one character,
 `**` any number of segments, `{a,b}` either alternative. A pattern without `**` or a directory matches files at the
@@ -704,24 +707,28 @@ finalizes the test tasks of its group, so it runs after failures too) writes `bu
 ```
 # Test selection shadow report
 
-- Test classes run: 8 in 2 tasks
-- Outside the selection: 6 (75.0% would not have run)
-- Escapes, failed outside the selection: 1
+- Test classes run: 8 in 2 tasks, 41.2 s
+- Outside the selection: 6 (75.0% would not have run), 29.6 s (71.8% of the time)
+- The selection would have run: 2, 11.6 s
+- Escapes, failed outside the selection: 1, 0.8 s
 - Failed inside the selection: 0
+
+Times are the test classes' own, in the test JVMs: without Gradle, compilation or the start of a JVM, and added up over parallel forks.
 
 ## Escapes
 
-- :app:test com.example.PricingServiceSpec
+- :app:test com.example.PricingServiceSpec (0.8 s)
 
 ## Tasks
 
-| Task | Narrowed | Ran | Would run | Outside | Escapes |
-|---|---|---|---|---|---|
-| :app:integrationTest | yes | 3 | 1 | 2 | 0 |
-| :app:test | yes | 5 | 1 | 4 | 1 |
+| Task | Narrowed | Ran | Would run | Outside | Escapes | Time | Would run, time |
+|---|---|---|---|---|---|---|---|
+| :app:integrationTest | yes | 3 | 1 | 2 | 0 | 36.9 s | 10.4 s |
+| :app:test | yes | 5 | 1 | 4 | 1 | 4.3 s | 1.2 s |
 ```
 
-- **Outside the selection**: test classes that ran but would not have run. Their share is the saving.
+- **Outside the selection**: test classes that ran but would not have run. Their share, of the classes and of their
+  time, is the saving.
 - **Escapes**: test classes outside the selection that failed, failures the selection would have hidden. Each one
   points at a rule that is missing or a dependency coverage cannot see; the changed files of that build are the input
   for a new full-run pattern or another fix.
@@ -729,8 +736,12 @@ finalizes the test tasks of its group, so it runs after failures too) writes `bu
 - **Narrowed** `no`: the selection would have run the whole task anyway (a full selection, or unit tests left whole).
 
 A test class counts as failed when one of its tests fails or the class fails as a whole. Nested classes count as
-their outermost class. The JSON keys are `version` (1), `executed`, `outside`, `escapes`, `failedInside` and `tasks`,
-each task with `taskPath`, `narrowed`, `selected`, `executed`, `failed`, `outside` and `escapes`.
+their outermost class. A test class's time is that of its run in the test JVM, from its start to its end, its setup
+and nested classes included; Gradle, compilation and the start of the JVM are not in it, and the times of parallel
+forks add up, so the total is not the build's wall-clock time. The JSON keys are `version` (1), `executed`, `outside`,
+`escapes`, `failedInside`, `executedMillis`, `wouldRunMillis`, `outsideMillis`, `escapesMillis` and `tasks`, each task
+with `taskPath`, `narrowed`, `selected`, `executed`, `failed`, `outside`, `escapes` and `durations` (test class to
+milliseconds; a result written before it existed has none, and its classes count as no time).
 
 Reporting hooks and CI integration
 ----------------------------------
@@ -744,7 +755,7 @@ never fails the build.
 | `onSelection { TestSelection selection -> }` | the selection, after `selectTests` wrote it | aggregator |
 | `onIndex { TestIndex index -> }` | the index, after `testIndex` wrote it | aggregator |
 | `onTestTask { TestTaskSelection task -> }` | what the selection does to a test task (`taskPath`, `outcome`: `NARROWED`, `SKIPPED`, `FULL` or `SHADOW`, `tests`, `dropped`, `reason`, `describe()`) | the task's project |
-| `onShadowReport { ShadowReport report -> }` | the shadow report (`executedCount()`, `outsideCount()`, `escapeCount()`, `caughtCount()`, `savings()`, `escapes()`) | aggregator |
+| `onShadowReport { ShadowReport report -> }` | the shadow report (`executedCount()`, `outsideCount()`, `escapeCount()`, `caughtCount()`, `savings()`, `escapes()`, and the times in milliseconds `executedMillis()`, `wouldRunMillis()`, `outsideMillis()`, `escapesMillis()`, `timeSavings()`) | aggregator |
 
 A hook is serialized into the configuration cache, so it must not call methods or read properties of the build script
 around it; define what it needs inside it. For example, TeamCity service messages:
@@ -775,8 +786,9 @@ subprojects {
 }
 ```
 
-**GitHub Actions** needs no hook. When the job provides them (`githubActions`, on by default), `selectTests` appends
-its Markdown summary to the job summary (`GITHUB_STEP_SUMMARY`) and writes the step outputs (`GITHUB_OUTPUT`):
+**GitHub Actions** needs no hook. When the job provides them (`githubActions`, on by default; off with
+`-Pgrails.test.githubActions=false`, for a tool that selects many times in one job), `selectTests` appends its Markdown
+summary to the job summary (`GITHUB_STEP_SUMMARY`) and writes the step outputs (`GITHUB_OUTPUT`):
 
 | Output | Value |
 |---|---|
@@ -912,6 +924,41 @@ artifact, and pass it with `-Pgrails.test.selection` to every matrix job. Each j
 a task with nothing selected is skipped. The selection is not checked against git when it is applied, so every job
 must check out the same commit.
 
+### Indexes built in shards
+
+A build that indexes its tests in several jobs, each running some of the test tasks, gets one index per job: each job's
+`testIndex` folds what that job recorded. Keep each job's `build/test-index.json` under its own name in one directory,
+and give `selectTests` the directory: it merges the index files in it (`*.json`) before it selects.
+
+```yaml
+      # index job, one per shard: matrix.tasks are the test tasks of the shard
+      - run: ./gradlew ${{ matrix.tasks }} -Pgrails.test.index --continue
+      - if: ${{ !cancelled() && hashFiles('build/test-index.json') != '' }}
+        run: mv build/test-index.json build/test-index-${{ matrix.shard }}.json
+      - if: ${{ !cancelled() && hashFiles('build/test-index-*.json') != '' }}
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: test-index-${{ matrix.shard }}
+          path: build/test-index-${{ matrix.shard }}.json
+
+      # selection job
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          pattern: test-index-*
+          path: build/test-indexes
+          merge-multiple: true
+      - run: ./gradlew selectTests -Pgrails.test.index.file=build/test-indexes -Pgrails.test.base=origin/${{ github.base_ref }}
+```
+
+The merge keeps every test, class, startup test and source file of every shard, and drops from a shard's
+`unrecordable` the classes another shard's tests executed, as `testIndex` does for its own tests. A merge of shards
+that do not share a commit fails, and the selection runs everything ("selection failed: the test indexes to merge are
+of different commits: ..."). Code on the plugin's classpath can merge index files itself with `TestIndex.merge`.
+
+A shard cannot give its recordings (`build/test-index/<task>/`) to one `testIndex` in another job instead: `testIndex`
+reads the class files the recordings name from the classpath of each test task, which are in the shard's build
+directories.
+
 **Several groups** keep one index and one selection per aggregator, in `<aggregator>/build`: cache or upload each
 group's `test-index.json`, restore each to where its aggregator looks for it, run `selectTests` without
 `-Pgrails.test.index.file`, and the tests with `-Pgrails.test.selection` and no value. Every `selectTests` appends its
@@ -978,10 +1025,11 @@ Known limitations
   each is credited with what the others ran at the same time, which selects more tests than needed. The plugin warns
   when a task enables it through a system property, `junit-platform.properties` or `SpockConfig.groovy`. Run test
   classes one after another in each JVM, and use parallel forks instead.
-- **The `includes` heuristic** cuts package roots to two segments. When the tests execute classes outside those roots
-  (framework classes, another organisation's packages) they are not indexed, so a change to them is "missing from the
-  index"; when third-party classes share the prefix, they are indexed needlessly. Set `includes` explicitly when either
-  matters.
+- **The `includes` heuristic** cuts package roots to two segments, of the project's sources and of the build's own
+  classes a test task has on its classpath. When the tests execute classes of another build (framework classes,
+  another organisation's packages) they are not indexed, so a change to them is "missing from the index"; when
+  third-party classes share a root (`org.apache.*` for a build whose packages start with `org.apache.grails`), they are
+  indexed needlessly, which slows the indexing run down. Set `includes` explicitly when either matters.
 - **A project's own JaCoCo coverage** keeps working during an indexing run: the recorder drains the agent per test
   class and appends every chunk to the task's own JaCoCo file as well, so a report built from it is complete. During
   an indexing run, however, the agent uses the index's `includes`, which replace the project's own JaCoCo include
@@ -1034,19 +1082,26 @@ In this repository
 
 The root build applies the Grails aggregate plugin (it is inert without the `-P` properties: no JaCoCo agent, no
 recorder, and only the tasks and configurations listed above), so the whole build is one group with the Grails
-conventions, and the example application [`grails-test-examples/test-selection`](../../grails-test-examples/test-selection)
-applies the Grails per-project plugin with framework classes indexed as well as its own. `gradle/functional-test-config.gradle` substitutes the recorder's
-coordinates with the `:grails-testing-support-test-index` project. From the repository root:
+conventions. `gradle/test-selection.settings.gradle`, which `settings.gradle` applies, adds the rest only when the
+build is asked for an index or a selection: with `-Pgrails.test.index` or `-Pgrails.test.selection`, or when
+`selectTests`, `testIndex` or `testSelectionShadowReport` is requested by its full name. Then every JVM project applies
+the Grails per-project plugin (but `:grails-testing-support-test-index`, whose tests stand in for the JaCoCo agent),
+records with the `:grails-testing-support-test-index` project, whose published coordinates do not resolve here, and
+indexes `grails.*`, `org.grails.*` and `org.apache.grails.*`: the framework's own packages, whichever module a test
+runs them in (the derived roots would be `org.apache.*`, every Apache library on the classpath). A build asked for
+neither applies nothing more. The example application
+[`grails-test-examples/test-selection`](../../grails-test-examples/test-selection) applies the per-project plugin
+itself and indexes its own package as well. From the repository root:
 
 ```bash
-./gradlew :grails-test-examples-test-selection:test :grails-test-examples-test-selection:integrationTest -Pgrails.test.index
+# index two modules: their tests run under the JaCoCo agent, and testIndex writes build/test-index.json
+./gradlew :grails-bootstrap:test :grails-core:test -Pgrails.test.index
 
 # the checkout's own uncommitted work would otherwise be part of the change, so list the change explicitly
-echo grails-test-examples/test-selection/grails-app/views/book/_summary.gsp > build/changed.txt
+echo grails-core/src/main/groovy/grails/config/external/WriterFilteringMap.groovy > build/changed.txt
 ./gradlew selectTests -Pgrails.test.index.file=build/test-index.json -Pgrails.test.changedFiles=build/changed.txt
 
-./gradlew :grails-test-examples-test-selection:test :grails-test-examples-test-selection:integrationTest \
-    -Pgrails.test.selection=build/test-selection.json
+./gradlew :grails-bootstrap:test :grails-core:test -Pgrails.test.selection=build/test-selection.json
 ```
 
 Selecting with git in a local clone needs an explicit base: `origin/HEAD` of a clone keeps pointing at whatever the
@@ -1055,8 +1110,9 @@ default branch was when it was cloned. Use `-Pgrails.test.base=origin/8.0.x` (or
 working tree when the index was built from `HEAD`.
 
 The plugin's own tests (`./gradlew :grails-gradle-test-selection:test` in `grails-gradle`) run fixture builds with
-Gradle TestKit and the configuration cache. One of them plants bugs in a small fixture, one at a time, and checks in
-shadow mode that every test class a bug makes fail is inside the selection made for it. Grails' own CI does not use test selection yet.
+Gradle TestKit and the configuration cache. Several of them plant bugs in small fixtures, one at a time, and check in
+shadow mode that every test class a bug makes fail is inside the selection made for it. Grails' own CI does not use test
+selection yet.
 
 When this is published
 ----------------------
